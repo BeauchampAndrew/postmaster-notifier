@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "PostmasterNotifier - Spam-rate spike alerts and weekly recap from Google Postmaster Tools"
+
+Parameters:
+  CodeBucket:
+    Type: String
+    Description: S3 bucket holding the Lambda deployment zip (deploy.sh fills this in)
+  CodeKey:
+    Type: String
+    Description: S3 key of the Lambda deployment zip (deploy.sh fills this in)
+  Domain:
+    Type: String
+    Description: Sending domain to monitor, as it appears in Google Postmaster Tools (e.g. yourdomain.com)
+  SenderEmail:
+    Type: String
+    Description: SES-verified From address for alert and recap emails (e.g. alerts@yourdomain.com)
+  RecipientEmail:
+    Type: String
+    Description: Where alerts and recaps are delivered
+  SesIdentity:
+    Type: String
+    Description: The SES identity the sender belongs to - a verified domain (yourdomain.com) or email address
+  SpamThresholdPercent:
+    Type: String
+    Default: "0.5"
+    Description: Daily user-reported spam rate (percent) that triggers an alert. Google's hard limit is 0.3.
+
+Resources:
+  NotifierRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: postmaster-notifier-role
+      Description: "PostmasterNotifier - Execution role for postmaster-notifier Lambda"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: postmaster-notifier-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:postmaster/google-oauth-*"
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/postmaster-notifier/*"
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: !Sub "arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesIdentity}"
+
+  NotifierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: postmaster-notifier
+      Description: "PostmasterNotifier - Checks Postmaster spam rate daily and sends weekly recap"
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt NotifierRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          DOMAIN: !Ref Domain
+          SENDER: !Ref SenderEmail
+          RECIPIENT: !Ref RecipientEmail
+          SPAM_THRESHOLD_PERCENT: !Ref SpamThresholdPercent
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+
+  DailyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: postmaster-notifier-daily
+      Description: "PostmasterNotifier - Daily 9am ET spam spike check"
+      ScheduleExpression: cron(0 13 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: daily-check
+          Arn: !GetAtt NotifierFunction.Arn
+          Input: '{"mode": "daily-check"}'
+
+  WeeklyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: postmaster-notifier-weekly
+      Description: "PostmasterNotifier - Monday 8am ET weekly recap"
+      ScheduleExpression: cron(0 12 ? * MON *)
+      State: ENABLED
+      Targets:
+        - Id: weekly-recap
+          Arn: !GetAtt NotifierFunction.Arn
+          Input: '{"mode": "weekly-recap"}'
+
+  DailyPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifierFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyRule.Arn
+
+  WeeklyPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifierFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WeeklyRule.Arn
